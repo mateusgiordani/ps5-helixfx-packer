@@ -92,6 +92,12 @@ python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
 
 Copy the generated `.hxbin` and `.f4bin` files to `/data/helixsr/` on your PS5 (see **[BYOF-GUIDE.md](https://github.com/mateusgiordani/ps5-helixfx/blob/main/docs/BYOF-GUIDE.md)** in `ps5-helixfx` for the full filename table and shader-cache notes).
 
+## Related Links
+
+- **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)** — PS5 BYOF payload runtime (Model E, Model K, FSR4, and built-in sandbox `nullfs` self-mount)
+- **[helixsr-ps5-showcase](https://github.com/mateusgiordani/helixsr-ps5-showcase)** — PS5 visual comparisons, zoomed crops, and benchmark results
+- **[windystrife/ps5-vicefx](https://github.com/windystrife/ps5-vicefx)** — upstream ViceFX project
+
 ## License
 
 **GPL-3.0-only** — see [LICENSE](LICENSE).
