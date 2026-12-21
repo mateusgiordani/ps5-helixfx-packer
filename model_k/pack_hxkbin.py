@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Pack and verify HXPS5K01 Model K BYOF bundles from local k_frame_prep recordings."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import struct
+import subprocess
+
+AUX = ["expo_sum.spv", "dump_reduce.spv", "dump_expo.spv", "dump_input.spv", "dump_keep.spv"]
+
+# Pins mirror hxk_header_ok in include/hxk_bundle.h.
+PINS = {
+    (1280, 720, 2560, 1440): (0x763CBBB2, 0xFCB5ECF4, 0xF1DF3BDE),
+    (1280, 720, 3840, 2160): (0x16F65D72, 0x09D50D0D, 0x92050C73),
+}
+
+OUTPUT_SHAPES = {
+    "0de7ee30e947ccc15a3cd8bdbcd1c461b5170a7d23054e6cfccf66e9f81c5b4f",  # 1440p output shape
+    "fbd3b1f35084a08aa0ba79a1c874dfc13a660de9af07c36c03f9208752fabf86",  # 4K output shape
+}
+
+
+def fnv(blob: bytes) -> int:
+    h = 2166136261
+    for b in blob:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def names(folder: Path):
+    net = re.findall(r'"(SPV_[A-Z0-9_]+\.spv)"', (folder / "ktable.h").read_text())
+    if len(set(net)) != 28 or len(net) != 28:
+        raise ValueError("Expected 28 unique network shaders in ktable.h")
+    return AUX + net
+
+
+def variant(blob: bytes, profile: str) -> bytes:
+    """Apply optional SPIR-V 1.6 Nontemporal (0x4000) output store mask to verified K output shaders."""
+    if hashlib.sha256(blob).hexdigest() not in OUTPUT_SHAPES:
+        raise ValueError("Unknown K output shader")
+    if profile == "base":
+        return blob
+    bindings = {"version": set(), "all": {8, 9, 10, 11}, "eight": {8}, "others": {9, 10, 11}}[profile]
+    w = list(struct.unpack(f"<{len(blob) // 4}I", blob))
+    w[1] = 0x10600
+    bmap, loads, stores = {}, {}, []
+    i = 5
+    while i < len(w):
+        n, op = divmod(w[i], 65536)
+        if op == 71 and w[i + 2] == 33:
+            bmap[w[i + 1]] = w[i + 3]
+        if op == 61:
+            loads[w[i + 2]] = w[i + 3]
+        if op == 99:
+            b = bmap[loads[w[i + 1]]]
+            stores.append(b)
+            if n != 5 or (w[i + 4] & 0x4000):
+                raise ValueError("Unexpected image operands on K output store")
+            if b in bindings:
+                w[i + 4] |= 0x4000
+        i += n
+    if stores != [8, 8, 8, 8, 9, 10, 11]:
+        raise ValueError(f"Unexpected output store bindings: {stores}")
+    return struct.pack(f"<{len(w)}I", *w)
+
+
+def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, expected=None) -> bytes:
+    frames = (folder / "frames.bin").read_bytes()
+    layout = frames[:2376]
+    magic, w, h = struct.unpack_from("<4sII", layout)
+    if magic != b"KLY1" or (w, h) not in ((2560, 1440), (3840, 2160)):
+        raise ValueError("Unknown K profile")
+    parts = [frames[5148:9916] + frames[2380:5068], (folder / "arena.bin").read_bytes()]
+    signature = tuple(map(fnv, [layout] + parts))
+    pair = next((key for key, value in PINS.items() if signature == value), None)
+    if pair is None or pair[2:] != (w, h) or (expected and pair != expected):
+        raise ValueError(f"{folder}: unverified or mismatched K trace, layout, template or tables")
+    lw, lh = pair[:2]
+    for i, name in enumerate(names(folder)):
+        blob = ((folder if i < 5 else kernels) / name).read_bytes()
+        if i == 32:
+            blob = variant(blob, nt)
+        if wave32:
+            blob = blob[:8] + struct.pack("<I", 0x4832) + blob[12:]
+        subprocess.run([validator, "--target-env", "vulkan1.3", "-"], input=blob, check=True)
+        parts.append(blob)
+    pos = 2836
+    entries = bytearray()
+    for blob in parts:
+        entries.extend(struct.pack("<III", pos, len(blob), fnv(blob)))
+        pos += len(blob)
+    flags = 10 | int(wave32) | (4 if nt == "all" else 0)
+    header = struct.pack("<8s7I", b"HXPS5K01", pos, flags, lw, lh, w, h, 33) + entries + layout
+    return header + struct.pack("<I", fnv(header)) + b"".join(parts)
+
+
+def verify_hxk(path: Path) -> None:
+    blob = path.read_bytes()
+    if len(blob) < 2836 or blob[:8] != b"HXPS5K01":
+        raise ValueError(f"{path}: not an HXPS5K01 bundle")
+    total, flags, lw, lh, ow, oh, n_stages = struct.unpack_from("<7I", blob, 8)
+    stored_hdr_hash = struct.unpack_from("<I", blob, 2832)[0]
+    if total != len(blob) or n_stages != 33 or stored_hdr_hash != fnv(blob[:2832]):
+        raise ValueError(f"{path}: header length/stage/hash mismatch")
+    pair = (lw, lh, ow, oh)
+    if pair not in PINS:
+        raise ValueError(f"{path}: unregistered profile {pair}")
+    at = 2836
+    part_hashes = []
+    for i in range(35):
+        off, sz, digest = struct.unpack_from("<3I", blob, 36 + i * 12)
+        if off != at or off + sz > len(blob) or fnv(blob[off : off + sz]) != digest:
+            raise ValueError(f"{path}: corrupted part {i}")
+        part_hashes.append(digest)
+        at += sz
+    if at != len(blob):
+        raise ValueError(f"{path}: trailing bytes after last part")
+    layout_hash = fnv(blob[456:2832])
+    if (layout_hash, part_hashes[0], part_hashes[1]) != PINS[pair]:
+        raise ValueError(f"{path}: layout/template/table signature mismatch")
+    print(f"OK {path} ({lw}x{lh} -> {ow}x{oh}, flags=0x{flags:x}, {len(blob):,} B, sha256={hashlib.sha256(blob).hexdigest()[:16]}...)")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("folder", type=Path, nargs="?", help="Recording folder (or parent with frame-<lh>-<oh> when --all)")
+    p.add_argument("kernels", type=Path, nargs="?", help="Directory with extracted Preset K SPV_*.spv shaders")
+    p.add_argument("out", type=Path, nargs="?", help="Output file (or output directory when --all)")
+    p.add_argument("--verify", type=Path, default=None, help="Verify an existing HXPS5K01 .hxbin file")
+    p.add_argument("--wave32", action="store_true", help="Tag SPIR-V modules with 0x4832 for PS5 Wave32")
+    p.add_argument("--nt", action="store_true", help="Apply experimental SPIR-V 1.6 Nontemporal stores on stage 32")
+    p.add_argument("--validator", default="spirv-val", help="Path to spirv-val executable")
+    p.add_argument("--all", action="store_true", help="Scan frame-<lh>-<oh> directories and write available pairs to out/")
+    a = p.parse_args()
+
+    if a.verify is not None:
+        verify_hxk(a.verify)
+        return
+    if not (a.folder and a.kernels and a.out):
+        p.error("folder, kernels, and out are required unless --verify is used")
+
+    if a.all:
+        a.out.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for ow, oh in ((2560, 1440), (3840, 2160)):
+            for lw, lh in ((1280, 720), (1920, 1080), (2560, 1440)):
+                folder = a.folder / f"frame-{lh}-{oh}"
+                if not (folder / "frames.bin").is_file():
+                    print(f"{folder}: missing trace/layout")
+                    continue
+                data = build(folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, (lw, lh, ow, oh))
+                prefix = "model-k-w32" if a.wave32 else "model-k"
+                path = a.out / f"{prefix}-{lw}x{lh}-{ow}x{oh}.hxbin"
+                if path.exists() and path.read_bytes() == data:
+                    print(path, "verified")
+                else:
+                    with path.open("xb") as f:
+                        f.write(data)
+                    print(path, len(data))
+                count += 1
+        if not count:
+            p.error("No verified K traces found")
+        return
+
+    data = build(a.folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator)
+    with a.out.open("xb") as f:
+        f.write(data)
+    print(a.out, len(data))
+
+
+if __name__ == "__main__":
+    main()

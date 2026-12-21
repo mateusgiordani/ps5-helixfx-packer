@@ -1,0 +1,19 @@
+# Generated packs, shaders, weights, and binaries — NEVER commit
+*.hxbin
+*.f4bin
+*.dll
+*.elf
+*.exe
+*.spv
+*.bin
+*.raw
+*.hxp
+*.hxb
+*.hxm
+*.zip
+*.lnk
+fsr4_f4_data.h
+out/
+artifacts/
+__pycache__/
+*.pyc
