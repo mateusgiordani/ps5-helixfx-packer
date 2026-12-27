@@ -159,6 +159,19 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capability"):
             pack.shader(source, None, True, 255)
 
+    def test_steam_33(self):
+        data = pe()
+        struct.pack_into("<H", data, 550, 32)
+        for i in range(32):
+            lang, leaf, start = 320+24*i, 1088+16*i, 1600+20*i
+            struct.pack_into("<II", data, 552+8*i, 401+i, 0x80000000+lang)
+            struct.pack_into("<12xHHII", data, 512+lang, 0, 1, 1033, leaf)
+            struct.pack_into("<II8x", data, 512+leaf, 4096+start, 20)
+            struct.pack_into("<4s16x", data, 512+start, b"DXBC")
+        self.assertEqual(len(dict(pack.resources(data, range(401, 433), 0))), 32)
+        with self.assertRaisesRegex(ValueError, r"pack_lsfg4\.py.*3\.1/3\.2"):
+            pack.build(data, "3.3")
+
     def test_bad_pe(self):
         for offset, value in [(552, 0), (560, 304), (556, 0xffffffff), (1352, 0xffffffff),
                               (1792, b"DXBC"), (1792, b"DXIL")]:

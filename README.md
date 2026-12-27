@@ -8,7 +8,7 @@ Use these scripts locally on your PC to pack and validate your own model files i
 - **HelixSR Model E (`HXPS5B01`)** — 6 resolution pairs, Wave32 + SPIR-V 1.6 Nontemporal (`NT16`)
 - **HelixSR Model K (`HXPS5K01`)** — Wave32 + optional `--ro-weights` (scalar-cached binding 14, `-5.58%` bit-exact, requires HelixFX v1.4.1+) validated against `spirv-val`
 - **FSR4 External (`F4PS5B01`)** — `fsr4-f8-lite.f4bin` and `fsr4-f8-full.f4bin`
-- **Lossless Scaling Frame Gen (`HXLSFG01`)** — `/data/ps5-lsfg/lsfg.pack` built offline from your own legally owned Steam `Lossless.dll` (LSFG 3.1/3.2 native SPIR-V, zero `Lossless.dll` or `vkd3d-shader` on PS5)
+- **Lossless Scaling Frame Gen & LS1 (`HXLSFG01` / `HXLS1001`)** — `/data/ps5-lsfg/lsfg.pack` (LSFG 3.1), `/data/ps5-lsfg/lsfg4.pack` (LSFG 4.0 from Steam 3.3.0.0), and `/data/ps5-lsfg/ls1.pack` (LS1 Performance sharpness 0–4) built offline from your own legally owned Steam `Lossless.dll` (zero `Lossless.dll`, DXBC, or `vkd3d-shader` on PS5)
 
 > **Never distribute generated `.hxbin`, `.f4bin`, `.pack`, `helixsr.dll`, NVIDIA DLSS DLLs, or `Lossless.dll`.** Keep all input and output files local and private.
 
@@ -22,7 +22,7 @@ Use these scripts locally on your PC to pack and validate your own model files i
 | `model_e/` | Model E Windows Vulkan capture (`reference.cpp`), compaction, `HXPS5B01` packer, Wave32 + NT16 generator, C++ + `spirv-val` verifier, and unit tests |
 | `model_k/` | Model K `HXPS5K01` packer/verifier (`pack_hxkbin.py`), read-only scalar-cache weight splitter (`ro_weights.py` + `test_ro_weights.py`), and optional host replay (`replay_hxkbin.py`) |
 | `fsr4/` | External `F4PS5B01` extractor (`f8_tables.py`) and optional experimental NT helper (`patch_f4_nt.py`) |
-| `lsfg/` | Lossless Scaling `HXLSFG01` BYOF `.pack` builder/inspector (`pack_lsfg.py` + `test_pack_lsfg.py`) |
+| `lsfg/` | Lossless Scaling BYOF packers & inspectors: `pack_lsfg.py` (`lsfg.pack` LSFG 3.1), `pack_lsfg4.py` (`lsfg4.pack` LSFG 4.0), `pack_ls1.py` (`ls1.pack` LS1 Performance) + `lsfg4_data/` (GPL-3.0) + unit tests |
 
 ---
 
@@ -98,28 +98,32 @@ python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
 
 ---
 
-## 4. Lossless Scaling Frame Gen (`HXLSFG01`, `lsfg.pack`)
+## 4. Lossless Scaling BYOF Packs (`lsfg.pack`, `lsfg4.pack`, `ls1.pack`)
 
-Build a private `HXLSFG01` Performance shader pack offline from your own legally owned Steam `Lossless.dll` (LSFG 3.1 / 3.2 builds carrying native Vulkan SPIR-V resources):
+Build private shader packs offline on your PC from your own legally owned Steam `Lossless.dll` (requires Node.js + `glslangValidator` + `spirv-val` for `pack_lsfg4.py` and `pack_ls1.py`):
 
 ```bash
-# Pack 25 validated Performance SPIR-V shaders -> out/lsfg/lsfg.pack
-python3 -B lsfg/pack_lsfg.py --dll <path-to-your-Lossless.dll> --ls-version 3.1 --out out/lsfg/lsfg.pack
-
-# Inspect & verify CRC32 + SHA-256 + spirv-val on an existing pack
+# A) LSFG 3.1 Performance -> out/lsfg/lsfg.pack (from LS 3.1/3.2 DLL with native SPIR-V)
+python3 -B lsfg/pack_lsfg.py --dll <path-to-your-Lossless-3.1.dll> --ls-version 3.1 --out out/lsfg/lsfg.pack
 python3 -B lsfg/pack_lsfg.py --inspect out/lsfg/lsfg.pack
 
-# Run self-contained unit tests (no proprietary DLL needed)
+# B) LSFG 4.0 (33 shaders: 401..432 + 10-bit HDR variant, 4K 25%/33%/50% graphs) -> out/lsfg/lsfg4.pack (from Steam LS 3.3.0.0 DLL)
+python3 -B lsfg/pack_lsfg4.py --dll <path-to-your-Lossless-3.3.dll> --out out/lsfg/lsfg4.pack
+python3 -B lsfg/pack_lsfg4.py --inspect out/lsfg/lsfg4.pack
+
+# C) LS1 Performance Spatial Finish (sharpness 0..4, works with BOTH LS 3.1/3.2 and Steam 3.3.0.0 DLL) -> out/lsfg/ls1.pack
+python3 -B lsfg/pack_ls1.py --dll <path-to-your-Lossless.dll> --out out/lsfg/ls1.pack
+python3 -B lsfg/pack_ls1.py --inspect out/lsfg/ls1.pack
+
+# Run all self-contained unit tests (no proprietary DLL needed)
 python3 -m unittest discover -s lsfg -p "test_*.py" -v
 ```
-
-> **Note:** Lossless Scaling 3.3.0.0+ (LSFG 4.0) uses DXBC resources (`401..432`) and is being investigated for a future `HXLSFG01` update.
 
 ---
 
 ## 5. Copy to PS5 (`/data/helixsr/` & `/data/ps5-lsfg/`)
 
-Copy generated `.hxbin` and `.f4bin` files to `/data/helixsr/` and `lsfg.pack` to `/data/ps5-lsfg/lsfg.pack` on your PS5 (see **[BYOF-GUIDE.md](https://github.com/mateusgiordani/ps5-helixfx/blob/main/docs/BYOF-GUIDE.md)** in `ps5-helixfx` for the full filename table and shader-cache notes).
+Copy generated `.hxbin` and `.f4bin` files to `/data/helixsr/` and your `.pack` files (`lsfg.pack`, `lsfg4.pack`, `ls1.pack`) to `/data/ps5-lsfg/` on your PS5 (see **[BYOF-GUIDE.md](https://github.com/mateusgiordani/ps5-helixfx/blob/main/docs/BYOF-GUIDE.md)** in `ps5-helixfx` for the full filename table and shader-cache notes).
 
 ## Related Links
 

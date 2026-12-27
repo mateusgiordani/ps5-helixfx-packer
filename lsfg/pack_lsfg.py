@@ -38,7 +38,7 @@ def read(path, limit):
         return data
 
 
-def resources(data):
+def resources(data, ids_wanted=IDS, delta=49):
     def unpack(fmt, pos):
         return struct.unpack_from("<" + fmt, data, pos)[0]
 
@@ -77,9 +77,14 @@ def resources(data):
         return entries
 
     ids = directory(directory(0x80000000).get(10, 0))
-    for logical in IDS:
-        require(logical+49 in ids, f"missing resource {logical+49}")
-        langs = directory(ids[logical+49])
+    if delta == 49 and not ids.keys() & set(range(304, 352)) and all(
+            rid in ids for rid in range(401, 433)):
+        raise ValueError("Steam 3.3 has LSFG 4.0 resources 401..432 and no native SPIR-V. "
+                         "Use pack_lsfg4.py for LSFG 4.0 or a Lossless 3.1/3.2 DLL for LSFG 3.1.")
+    for logical in ids_wanted:
+        rid = logical + delta
+        require(rid in ids, f"missing resource {rid}")
+        langs = directory(ids[rid])
         require(len(langs) == 1, "ambiguous language")
         leaf = next(iter(langs.values()))
         require(leaf < 0x80000000 and leaf+16 <= size, "bad resource leaf")
