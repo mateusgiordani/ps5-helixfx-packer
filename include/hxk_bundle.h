@@ -25,6 +25,9 @@ struct HxkHeader {
 };
 #pragma pack(pop)
 // Exposure sums and reduction. Older code gave each the 8,294,400 bytes of the capture.
+// Hybrid's finish: K's 1440p output, then for LS1 its RGBA8 copy, the 5120x2880 R16F residual and a 256-byte UBO slot.
+static constexpr uint32_t HXK_MID_BYTES=2560u*1440u*8u, HXK_LS1_PRE_BYTES=2560u*1440u*4u, HXK_LS1_NET_BYTES=5120u*2880u*2u;
+static constexpr uint32_t HXK_LS1_BYTES=HXK_LS1_PRE_BYTES+HXK_LS1_NET_BYTES+256u;
 static constexpr uint32_t HXK_EXPO_FULL=8294400u, HXK_EXPO_SMALL=65536u;
 static_assert(sizeof(HxkHeader)==2836 && sizeof(HxkLayout)==2376,"HXPS5K01 ABI");
 static inline uint32_t hxk_hash(const void *p,size_t n){
