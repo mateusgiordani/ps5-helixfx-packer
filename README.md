@@ -2,7 +2,7 @@
 
 # ps5-helixfx-packer
 
-Standalone open-source (GPL-3.0) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)**.
+Standalone open-source (GPL-3.0) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)** — specialized for the **Base PS5 (`CFI-1014A`, AMD Oberon GFX1013)**, profiled and validated across both a real Base PS5 and an **AMD BC-250** (shared Oberon GFX1013 silicon).
 
 Use these scripts locally on your PC to pack and validate your own model files into the external PS5 bundle formats read from `/data/helixsr/` and `/data/ps5-lsfg/`:
 - **HelixSR Model E (`HXPS5B01`)** — 6 resolution pairs, Wave32 + SPIR-V 1.6 Nontemporal (`NT16`)
