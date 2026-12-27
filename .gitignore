@@ -1,6 +1,7 @@
 # Generated packs, shaders, weights, and binaries — NEVER commit
 *.hxbin
 *.f4bin
+*.pack
 *.dll
 *.elf
 *.exe

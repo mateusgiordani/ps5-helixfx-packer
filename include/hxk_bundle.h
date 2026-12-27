@@ -3,7 +3,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-enum { HXK_WAVE32=1, HXK_MVLO=2, HXK_NT=4, HXK_RG16F=8 };
+enum { HXK_WAVE32=1, HXK_MVLO=2, HXK_NT=4, HXK_RG16F=8, HXK_FLAG_RO_WEIGHTS=16 };
+// HXK_FLAG_RO_WEIGHTS: the eight large stages read their static weight table through a NonWritable
+// SSBO at binding 14, bound to the same arena window as binding 12. Clear in every older pack.
+// HXK_RG16F describes the source bundle ABI. Runtime history storage is selected independently.
 #pragma pack(push,1)
 struct HxkLayout {
     char magic[4];
@@ -21,6 +24,8 @@ struct HxkHeader {
     uint32_t hash;
 };
 #pragma pack(pop)
+// Exposure sums and reduction. Older code gave each the 8,294,400 bytes of the capture.
+static constexpr uint32_t HXK_EXPO_FULL=8294400u, HXK_EXPO_SMALL=65536u;
 static_assert(sizeof(HxkHeader)==2836 && sizeof(HxkLayout)==2376,"HXPS5K01 ABI");
 static inline uint32_t hxk_hash(const void *p,size_t n){
     const uint8_t *b=(const uint8_t*)p;
@@ -32,7 +37,7 @@ static inline uint32_t hxk_hash(const void *p,size_t n){
 // replayed profiles. FNV detects damage, it does not authenticate GPU code.
 static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
     if(!h || bytes!=h->bytes || bytes>32u*1024*1024 || memcmp(h->magic,"HXPS5K01",8)
-       || h->n_stages!=33 || (h->flags&~5u)!=10
+       || h->n_stages!=33 || (h->flags&~21u)!=10
        || h->hash!=hxk_hash(h,offsetof(HxkHeader,hash))) return 0;
     // Match the entire pair. A new trace needs its own validated signature,
     // even if its output size is already supported.
@@ -57,12 +62,48 @@ static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
     }
     return at==bytes;
 }
+// Bytes each exposure buffer needs. The three shaders have three storage accesses to them:
+//   expo_sum     writes word g, the workgroup index, g < expo (one row of l.expo groups)
+//   dump_reduce  reads word i (+ constants[296]/4, 0) only while i < constants[288] (== expo), writes word constants[304]/4 (0)
+//   dump_expo    reads word constants[592]/4 (0)
+// expo is 450 at 1440p and 113 at 2160p, so at most 1,800 bytes. The layout and constants are
+// pinned by hxk_header_ok. The proof holds for these exact shaders, in base or Wave32 marking.
+// Anything else keeps the full size. The descriptor range is the buffer, so the GPU clamps to it.
+static inline uint32_t hxk_expo_bytes(const HxkHeader *h){
+    static constexpr uint32_t size[3]={13912,5848,1644};
+    static constexpr uint32_t hash[2][3]={{0xa300b0a3u,0x7c84c8abu,0x30025deeu},
+                                          {0xce97d92bu,0xec82df73u,0x4e328326u}};
+    if(!h->layout.expo || h->layout.expo>HXK_EXPO_SMALL/4) return HXK_EXPO_FULL;
+    for(unsigned i=0;i<3;i++)
+        if(h->part[i+2].size!=size[i] || h->part[i+2].hash!=hash[h->flags&HXK_WAVE32][i]) return HXK_EXPO_FULL;
+    return HXK_EXPO_SMALL;
+}
+static inline bool hxk_ro_part(unsigned i){ return (i>=7 && i<11) || (i>=30 && i<34); } // ENC0-3, DEC3-0
+// Binding 14 must exist, read-only, exactly where the header says and nowhere else.
+static inline bool hxk_ro_ok(const uint8_t *b,size_t n,bool want){
+    uint32_t id=0,count=0,read_only=0,storage=0;
+    for(unsigned pass=0;pass<2;pass++)
+        for(size_t at=20;at<n;){
+            uint32_t w[4]={};
+            memcpy(w,b+at,4);
+            const size_t len=(w[0]>>16)*4;
+            if(!len || len>n-at) return false;
+            memcpy(w,b+at,len<16?len:16);
+            const uint32_t op=w[0]&65535;
+            if(!pass && op==71 && len==16 && w[2]==33 && w[3]==14) { id=w[1]; count++; }
+            if(pass && op==71 && len==12 && w[1]==id && w[2]==24) read_only++;
+            if(pass && op==59 && len==16 && w[2]==id && w[3]==12) storage++;
+            at+=len;
+        }
+    return want ? count==1 && read_only==1 && storage==1 : !count;
+}
 static inline int hxk_part_ok(const HxkHeader *h,unsigned i,const void *data,size_t n){
     if(!h || i>=35 || !data || n!=h->part[i].size || n<20 || n%4 || hxk_hash(data,n)!=h->part[i].hash) return 0;
     if(i<2) return 1;
     uint32_t w[5]; memcpy(w,data,sizeof w);
     if(w[0]!=0x07230203u || w[1]>0x10600u || !w[3] || w[4]
        || ((w[2]==0x4832u)!=bool(h->flags&HXK_WAVE32))) return 0;
+    if(!hxk_ro_ok((const uint8_t *)data,n,(h->flags&HXK_FLAG_RO_WEIGHTS) && hxk_ro_part(i))) return 0;
     if(i!=34) return 1;
     // Check all seven writes in the selected output shape.
     unsigned writes=0;

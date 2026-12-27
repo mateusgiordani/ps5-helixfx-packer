@@ -4,12 +4,13 @@
 
 Standalone open-source (GPL-3.0) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)**.
 
-Use these scripts locally on your PC to pack and validate your own model files into the external PS5 bundle formats read from `/data/helixsr/`:
+Use these scripts locally on your PC to pack and validate your own model files into the external PS5 bundle formats read from `/data/helixsr/` and `/data/ps5-lsfg/`:
 - **HelixSR Model E (`HXPS5B01`)** — 6 resolution pairs, Wave32 + SPIR-V 1.6 Nontemporal (`NT16`)
-- **HelixSR Model K (`HXPS5K01`)** — Wave32 bundles validated against `spirv-val`
+- **HelixSR Model K (`HXPS5K01`)** — Wave32 + optional `--ro-weights` (scalar-cached binding 14, `-5.58%` bit-exact, requires HelixFX v1.4.1+) validated against `spirv-val`
 - **FSR4 External (`F4PS5B01`)** — `fsr4-f8-lite.f4bin` and `fsr4-f8-full.f4bin`
+- **Lossless Scaling Frame Gen (`HXLSFG01`)** — `/data/ps5-lsfg/lsfg.pack` built offline from your own legally owned Steam `Lossless.dll` (LSFG 3.1/3.2 native SPIR-V, zero `Lossless.dll` or `vkd3d-shader` on PS5)
 
-> **Never distribute generated `.hxbin`, `.f4bin`, `helixsr.dll`, NVIDIA DLSS DLLs, or `Lossless.dll`.** Keep all input and output files local and private.
+> **Never distribute generated `.hxbin`, `.f4bin`, `.pack`, `helixsr.dll`, NVIDIA DLSS DLLs, or `Lossless.dll`.** Keep all input and output files local and private.
 
 ---
 
@@ -19,8 +20,9 @@ Use these scripts locally on your PC to pack and validate your own model files i
 |---|---|
 | `include/` | Shared C++ bundle ABI headers (`hx_bundle.h`, `hxk_bundle.h`, `wave_guard.h`) |
 | `model_e/` | Model E Windows Vulkan capture (`reference.cpp`), compaction, `HXPS5B01` packer, Wave32 + NT16 generator, C++ + `spirv-val` verifier, and unit tests |
-| `model_k/` | Model K `HXPS5K01` packer/verifier (`pack_hxkbin.py`) and optional host replay (`replay_hxkbin.py`) |
+| `model_k/` | Model K `HXPS5K01` packer/verifier (`pack_hxkbin.py`), read-only scalar-cache weight splitter (`ro_weights.py` + `test_ro_weights.py`), and optional host replay (`replay_hxkbin.py`) |
 | `fsr4/` | External `F4PS5B01` extractor (`f8_tables.py`) and optional experimental NT helper (`patch_f4_nt.py`) |
+| `lsfg/` | Lossless Scaling `HXLSFG01` BYOF `.pack` builder/inspector (`pack_lsfg.py` + `test_pack_lsfg.py`) |
 
 ---
 
@@ -65,15 +67,23 @@ python3 -B model_e/verify_wave_default.py \
 
 ---
 
-## 2. HelixSR Model K (`HXPS5K01`, Wave32)
+## 2. HelixSR Model K (`HXPS5K01`, Wave32 + `--ro-weights`)
 
 From your local `k_frame_prep` recordings (`frame-<in_h>-<out_h>/`) and extracted Preset K SPIR-V kernels:
 
 ```bash
+# Recommended for HelixFX v1.4.1+: Wave32 + read-only scalar-cached weights (binding 14, -5.58% bit-exact)
+python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5 --all --wave32 --ro-weights --validator spirv-val
+
+# Legacy Wave32 pack (compatible with HelixFX v1.3.x / v1.4.0)
 python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5 --all --wave32 --validator spirv-val
 
 # Verify a generated HXPS5K01 bundle
 python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5/model-k-w32-1280x720-2560x1440.hxbin
+python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5/model-k-w32-1280x720-3840x2160.hxbin
+
+# Run self-contained unit tests (no proprietary files needed)
+python3 -m unittest discover -s model_k -p "test_*.py" -v
 ```
 
 ---
@@ -88,9 +98,28 @@ python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
 
 ---
 
-## 4. Copy to PS5 (`/data/helixsr/`)
+## 4. Lossless Scaling Frame Gen (`HXLSFG01`, `lsfg.pack`)
 
-Copy the generated `.hxbin` and `.f4bin` files to `/data/helixsr/` on your PS5 (see **[BYOF-GUIDE.md](https://github.com/mateusgiordani/ps5-helixfx/blob/main/docs/BYOF-GUIDE.md)** in `ps5-helixfx` for the full filename table and shader-cache notes).
+Build a private `HXLSFG01` Performance shader pack offline from your own legally owned Steam `Lossless.dll` (LSFG 3.1 / 3.2 builds carrying native Vulkan SPIR-V resources):
+
+```bash
+# Pack 25 validated Performance SPIR-V shaders -> out/lsfg/lsfg.pack
+python3 -B lsfg/pack_lsfg.py --dll <path-to-your-Lossless.dll> --ls-version 3.1 --out out/lsfg/lsfg.pack
+
+# Inspect & verify CRC32 + SHA-256 + spirv-val on an existing pack
+python3 -B lsfg/pack_lsfg.py --inspect out/lsfg/lsfg.pack
+
+# Run self-contained unit tests (no proprietary DLL needed)
+python3 -m unittest discover -s lsfg -p "test_*.py" -v
+```
+
+> **Note:** Lossless Scaling 3.3.0.0+ (LSFG 4.0) uses DXBC resources (`401..432`) and is being investigated for a future `HXLSFG01` update.
+
+---
+
+## 5. Copy to PS5 (`/data/helixsr/` & `/data/ps5-lsfg/`)
+
+Copy generated `.hxbin` and `.f4bin` files to `/data/helixsr/` and `lsfg.pack` to `/data/ps5-lsfg/lsfg.pack` on your PS5 (see **[BYOF-GUIDE.md](https://github.com/mateusgiordani/ps5-helixfx/blob/main/docs/BYOF-GUIDE.md)** in `ps5-helixfx` for the full filename table and shader-cache notes).
 
 ## Related Links
 
