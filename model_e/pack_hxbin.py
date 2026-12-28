@@ -6,7 +6,10 @@ from pathlib import Path
 import argparse
 import hashlib
 import struct
-import sys
+import tempfile
+import os
+
+CAP = 64 << 20
 
 MAGIC = b"HXPS5B01"
 VERSION = 1
@@ -206,6 +209,7 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
     # VRAM estimate: buffers + images + 8*8KB UBOs + 16 MiB tiling/alignment margin
     vram_bytes = buf_vram + img_vram + 8 * UBO_BYTES + (16 << 20)
 
+    validate_bindings(buffers, flat_layouts, pipes, descriptors, dispatches, plans)
     payload = bytearray()
     for row in buffers:
         payload.extend(struct.pack("<4I", *row))
@@ -249,7 +253,7 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
     assert len(hdr) == 88
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"model-e-{lw}x{lh}-{ow}x{oh}.hxbin"
-    out_path.write_bytes(hdr + payload)
+    publish(out_path, hdr + payload)
     print(
         f"Wrote {out_path} ({out_path.stat().st_size / 1048576:.2f} MiB): "
         f"{lw}x{lh} -> {ow}x{oh}, {len(pipes)} pipes, {len(buffers)} bufs, "
@@ -258,8 +262,69 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
     return out_path
 
 
+def validate_bindings(buffers, layouts, pipes, descriptors, dispatches, plans):
+    resources = {rid: (size, usage) for rid, size, usage, _ in buffers}
+    if len(resources) != len(buffers) or any(not 2 <= rid < 512 for rid in resources):
+        raise ValueError("invalid buffer IDs")
+    expected = []
+    for _, _, first, count in pipes:
+        if not 1 <= count <= 32 or first + count > len(layouts):
+            raise ValueError("invalid pipeline layout")
+        elements = set()
+        slots = set()
+        for slot, typ, n in layouts[first:first + count]:
+            if slot in slots or not 0 <= slot < 128 or not 1 <= n <= 32 or typ not in (0, 2, 3, 6, 7):
+                raise ValueError("invalid descriptor layout")
+            slots.add(slot)
+            elements.update((slot, i, typ) for i in range(n))
+        expected.append(elements)
+    for pipe, _, _, _, first, count in dispatches:
+        if pipe >= len(pipes) or first + count > len(descriptors):
+            raise ValueError("invalid dispatch")
+        missing = expected[pipe].copy()
+        for slot, elem, typ, rid, off, _, size in descriptors[first:first + count]:
+            key = slot, elem, typ
+            if key not in missing:
+                raise ValueError("duplicate or unexpected descriptor")
+            missing.remove(key)
+            if typ in (6, 7):
+                limit, usage = (UBO_BYTES, 0x10) if rid == 1 else resources.get(rid, (0, 0))
+                whole = typ == 7 and size == (1 << 64) - 1
+                if not usage & (0x10 if typ == 6 else 0x20) or not 0 <= off < limit or not (whole or 0 < size <= limit - off):
+                    raise ValueError("invalid buffer descriptor")
+        if missing:
+            raise ValueError("incomplete descriptor coverage")
+    for i, (first, count, _, *offsets) in enumerate(plans):
+        if not 1 <= count <= 32 or first + count > len(dispatches):
+            raise ValueError("invalid plan")
+        for j, off in enumerate(offsets):
+            optional = i == 0 and j in (2, 3, 6)
+            if (not optional and not off) or off % 4 or not 0 <= off <= UBO_BYTES - 4:
+                raise ValueError("invalid patch offset")
+        if bool(offsets[2]) != bool(offsets[3]):
+            raise ValueError("incomplete previous jitter pair")
+
+
+def publish(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        with staged.open("wb") as out:
+            if out.write(data) != len(data):
+                raise OSError("short Model E write")
+            out.flush()
+            os.fsync(out.fileno())
+        verify_bundle(staged)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def verify_bundle(path: Path):
-    raw = path.read_bytes()
+    with path.open("rb") as src:
+        raw = src.read(CAP + 1)
+    if len(raw) > CAP:
+        raise ValueError("bundle exceeds 64 MiB")
     if len(raw) < 88:
         raise ValueError("file smaller than 88-byte header")
     fields = struct.unpack_from("<8s16IQQ", raw, 0)
@@ -267,6 +332,8 @@ def verify_bundle(path: Path):
     if magic != MAGIC or ver != VERSION:
         raise ValueError(f"bad magic/version: {magic!r} v{ver}")
     expected = 88 + nb * 16 + ni * 16 + nl * 12 + np * 16 + nd * 32 + ng * 24 + npl * 40 + bsz
+    if bsz < 16 or bsz % 4:
+        raise ValueError("invalid blob size")
     if len(raw) != expected:
         raise ValueError(f"size mismatch: file {len(raw)} vs header {expected}")
     if flags != FLAG_WAVE64 | FLAG_MVLO or _ or ubo != UBO_BYTES or npl != 3:
@@ -277,16 +344,49 @@ def verify_bundle(path: Path):
     if any(not 0 < n <= limit for n, limit in zip(counts, (128, 64, 512, 24, 4096, 128))):
         raise ValueError("invalid table size")
     estimate = 8 * UBO_BYTES + (16 << 20)
+    images = set()
     for i in range(nb + ni):
         rid, x, y, fmt = struct.unpack_from("<4I", raw, 88 + 16 * i)
         if i < nb:
+            if not x or (fmt != NO_DATA and (fmt % 4 or fmt + x > bsz)):
+                raise ValueError("invalid buffer size or upload range")
             estimate += x
         elif fmt in FMT_BPP and fmt != 76 and 0 < x <= 8192 and 0 < y <= 8192:
+            if not 0 < rid < 512 or rid in images:
+                raise ValueError("invalid image ID")
+            images.add(rid)
             estimate += x * y * FMT_BPP[fmt]
         else:
             raise ValueError("invalid internal image")
     if estimate != vram:
         raise ValueError("inconsistent VRAM estimate")
+    pos = 88 + 16 * (nb + ni)
+
+    def table(fmt, count):
+        nonlocal pos
+        start = pos
+        pos += struct.calcsize(fmt) * count
+        return list(struct.iter_unpack(fmt, raw[start:pos]))
+
+    layouts, pipes = table("<3I", nl), table("<4I", np)
+    descriptors = table("<6IQ", nd)
+    dispatches, plans = table("<6I", ng), table("<10I", npl)
+    for off, words, _, _ in pipes:
+        if off % 4 or words < 5 or off + 4 * words > bsz or raw[pos+off:pos+off+4] != SPV_MAGIC:
+            raise ValueError("invalid SPIR-V range or magic")
+    for _, x, y, z, first, count in dispatches:
+        if not (x and y and z):
+            raise ValueError("empty dispatch")
+        for _, _, typ, rid, *_ in descriptors[first:first+count]:
+            if typ == 0 and rid > 1:
+                raise ValueError("invalid sampler")
+            if typ in (2, 3) and rid not in images and not 512 <= rid < 516:
+                raise ValueError("invalid image reference")
+    for _, _, off, *_ in plans:
+        if off % 4 or off + UBO_BYTES > bsz:
+            raise ValueError("plan UBO template out of bounds")
+    validate_bindings(list(struct.iter_unpack("<4I", raw[88:88 + 16 * nb])),
+                      layouts, pipes, descriptors, dispatches, plans)
     actual = fnv64(raw[88:])
     if actual != csum:
         raise ValueError(f"FNV-64 mismatch: {actual:#x} != {csum:#x}")
@@ -302,13 +402,15 @@ def main():
     ap.add_argument("capture_dir", type=Path, nargs="?", help="local capture directory containing compact/ + probes")
     ap.add_argument("-o", "--out-dir", type=Path, default=Path("."), help="output directory for .hxbin")
     args = ap.parse_args()
-    if args.verify:
-        verify_bundle(args.verify)
-        return
-    if not args.capture_dir:
-        ap.error("provide capture_dir or --verify <file.hxbin>")
-    out = pack_bundle(args.capture_dir, args.out_dir)
-    verify_bundle(out)
+    try:
+        if args.verify:
+            verify_bundle(args.verify)
+        elif args.capture_dir:
+            pack_bundle(args.capture_dir, args.out_dir)
+        else:
+            ap.error("provide capture_dir or --verify <file.hxbin>")
+    except (OSError, ValueError, struct.error, KeyError, IndexError, OverflowError) as exc:
+        ap.error(f"{args.verify or args.capture_dir}: {exc}")
 
 
 if __name__ == "__main__":

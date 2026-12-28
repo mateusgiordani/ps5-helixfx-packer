@@ -119,7 +119,7 @@ def inspect(data, validator=None):
         require(zlib.crc32(code) == crc, "shader CRC mismatch")
         shader(code, validator)
     require(end == len(data), "trailing bytes")
-    return f"HXLS1001 LS1 Performance ABI 1, sharpness 0..4, {end} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}"
+    return f"HXLS1001 LS1 Performance ABI 1, sharpness 0..4, {end} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}, spirv-val={'passed' if validator else 'skipped'}"
 
 
 def compile_all(dll, optimize):

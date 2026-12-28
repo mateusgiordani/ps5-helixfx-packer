@@ -88,7 +88,7 @@ def analyse(ins):
     deco = [x for op, x in head if op == DECORATE and len(x) == 3 and x[1] in (33, 34)]
     need(sorted(deco) == sorted([[ssbo, 33, 12], [ssbo, 34, 0]]), 'expected only set 0 binding 12')
     # Pointers: chain id -> (root variable, provenance ids or push word)
-    root, taint, held = {}, {}, {}
+    root, taint = {}, {}
     uses = []
     get = lambda v: taint.get(v, frozenset())
     base = lambda p: root.get(p, p)

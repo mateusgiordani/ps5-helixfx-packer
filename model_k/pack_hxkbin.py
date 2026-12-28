@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Pack and verify HXPS5K01 Model K BYOF bundles from local k_frame_prep recordings."""
 import argparse
+import errno
 import hashlib
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ro_weights
 
 AUX = ["expo_sum.spv", "dump_reduce.spv", "dump_expo.spv", "dump_input.spv", "dump_keep.spv"]
+MAX_TOTAL = 32 << 20
+MAX_PART = 4 << 20
 
 # Pins mirror hxk_header_ok in include/hxk_bundle.h.
 PINS = {
@@ -104,18 +109,54 @@ def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, ex
         parts.append(blob)
     pos = 2836
     entries = bytearray()
-    for blob in parts:
+    for i, blob in enumerate(parts):
+        if not 0 < len(blob) <= MAX_PART:
+            raise ValueError(f"{folder}: part {i} size {len(blob)} exceeds 4 MiB cap")
         entries.extend(struct.pack("<III", pos, len(blob), fnv(blob)))
         pos += len(blob)
+    if pos > MAX_TOTAL:
+        raise ValueError(f"{folder}: total size {pos} exceeds 32 MiB cap")
     flags = 10 | int(wave32) | (4 if nt == "all" else 0) | (ro_weights.FLAG if ro else 0)
     header = struct.pack("<8s7I", b"HXPS5K01", pos, flags, lw, lh, w, h, 33) + entries + layout
     return header + struct.pack("<I", fnv(header)) + b"".join(parts)
 
 
+def publish(path: Path, data: bytes) -> str:
+    if path.exists():
+        if path.read_bytes() == data:
+            return "verified"
+        raise FileExistsError(f"{path}: destination already exists with different content")
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        with staged.open("wb") as out:
+            if out.write(data) != len(data):
+                raise OSError("short Model K write")
+            out.flush()
+            os.fsync(out.fileno())
+        if os.name == "nt":
+            os.rename(staged, path)
+        else:
+            try:
+                os.link(staged, path)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                with os.fdopen(fd, "wb") as out:
+                    if out.write(data) != len(data):
+                        raise OSError("short Model K write")
+                    out.flush()
+                    os.fsync(out.fileno())
+    finally:
+        staged.unlink(missing_ok=True)
+    return str(len(data))
+
+
 def verify_hxk(path: Path) -> None:
     blob = path.read_bytes()
-    if len(blob) < 2836 or blob[:8] != b"HXPS5K01":
-        raise ValueError(f"{path}: not an HXPS5K01 bundle")
+    if len(blob) < 2836 or len(blob) > MAX_TOTAL or blob[:8] != b"HXPS5K01":
+        raise ValueError(f"{path}: not a valid HXPS5K01 bundle (size/magic)")
     total, flags, lw, lh, ow, oh, n_stages = struct.unpack_from("<7I", blob, 8)
     stored_hdr_hash = struct.unpack_from("<I", blob, 2832)[0]
     if total != len(blob) or n_stages != 33 or stored_hdr_hash != fnv(blob[:2832]):
@@ -127,7 +168,7 @@ def verify_hxk(path: Path) -> None:
     part_hashes = []
     for i in range(35):
         off, sz, digest = struct.unpack_from("<3I", blob, 36 + i * 12)
-        if off != at or off + sz > len(blob) or fnv(blob[off : off + sz]) != digest:
+        if not 0 < sz <= MAX_PART or off != at or off + sz > len(blob) or fnv(blob[off : off + sz]) != digest:
             raise ValueError(f"{path}: corrupted part {i}")
         part_hashes.append(digest)
         at += sz
@@ -159,39 +200,35 @@ def main() -> None:
     p.add_argument("--all", action="store_true", help="Scan frame-<lh>-<oh> directories and write available pairs to out/")
     a = p.parse_args()
 
-    if a.verify is not None:
-        verify_hxk(a.verify)
-        return
-    if not (a.folder and a.kernels and a.out):
-        p.error("folder, kernels, and out are required unless --verify is used")
+    try:
+        if a.verify is not None:
+            verify_hxk(a.verify)
+            return
+        if not (a.folder and a.kernels and a.out):
+            p.error("folder, kernels, and out are required unless --verify is used")
 
-    if a.all:
-        a.out.mkdir(parents=True, exist_ok=True)
-        count = 0
-        for ow, oh in ((2560, 1440), (3840, 2160)):
-            for lw, lh in ((1280, 720), (1920, 1080), (2560, 1440)):
+        if a.all:
+            a.out.mkdir(parents=True, exist_ok=True)
+            count = 0
+            for pair in PINS:
+                lw, lh, ow, oh = pair
                 folder = a.folder / f"frame-{lh}-{oh}"
                 if not (folder / "frames.bin").is_file():
                     print(f"{folder}: missing trace/layout")
                     continue
-                data = build(folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, (lw, lh, ow, oh), ro=a.ro_weights)
+                data = build(folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, pair, ro=a.ro_weights)
                 prefix = "model-k-w32" if a.wave32 else "model-k"
                 path = a.out / f"{prefix}-{lw}x{lh}-{ow}x{oh}.hxbin"
-                if path.exists() and path.read_bytes() == data:
-                    print(path, "verified")
-                else:
-                    with path.open("xb") as f:
-                        f.write(data)
-                    print(path, len(data))
+                print(path, publish(path, data))
                 count += 1
-        if not count:
-            p.error("No verified K traces found")
-        return
+            if not count:
+                p.error("No verified K traces found")
+            return
 
-    data = build(a.folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, ro=a.ro_weights)
-    with a.out.open("xb") as f:
-        f.write(data)
-    print(a.out, len(data))
+        data = build(a.folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, ro=a.ro_weights)
+        print(a.out, publish(a.out, data))
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

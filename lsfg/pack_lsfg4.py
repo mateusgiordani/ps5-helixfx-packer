@@ -200,7 +200,7 @@ def inspect(data, validator=None):
             validate(code, validator, j)
         require(start == end, "shader section length")
     require(end == len(data), "trailing bytes")
-    return f"HXLSFG01 LSFG 4.0 ABI 2, 33 shaders, 4 graphs, {end} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}"
+    return f"HXLSFG01 LSFG 4.0 ABI 2, 33 shaders, 4 graphs, {end} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}, spirv-val={'passed' if validator else 'skipped'}"
 
 
 def compile_all(dll, optimize):

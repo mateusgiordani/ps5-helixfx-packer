@@ -42,10 +42,12 @@ def resources(data, ids_wanted=IDS, delta=49):
     def unpack(fmt, pos):
         return struct.unpack_from("<" + fmt, data, pos)[0]
 
+    require(len(data) >= 64, "short PE header")
     pe = unpack("I", 60)
-    require(data[:2] == b"MZ" and pe >= 64 and data[pe:pe+4] == b"PE\0\0", "invalid PE")
+    require(data[:2] == b"MZ" and 64 <= pe <= len(data)-26 and data[pe:pe+4] == b"PE\0\0", "invalid PE")
     count, opt_size = unpack("H", pe+6), unpack("H", pe+20)
     opt = pe + 24
+    require(opt + opt_size + count * 40 <= len(data), "truncated PE tables")
     dirs = {0x10b: 96, 0x20b: 112}.get(unpack("H", opt))
     require(dirs and opt_size >= dirs+24 and unpack("I", opt+dirs-4) >= 3, "no PE resources")
     root, size = struct.unpack_from("<II", data, opt+dirs+16)
@@ -181,7 +183,7 @@ def inspect(data, validator=None):
         require(end <= length and zlib.crc32(blob) == crc, "row CRC mismatch")
         shader(blob, validator, False, logical)
     require(end == length, "trailing bytes")
-    return f"HXLSFG01 LS 3.{minor} ABI 1, 25 shaders, {length} bytes"
+    return f"HXLSFG01 LS 3.{minor} ABI 1, 25 shaders, {length} bytes, spirv-val={'passed' if validator else 'skipped'}"
 
 
 def main():

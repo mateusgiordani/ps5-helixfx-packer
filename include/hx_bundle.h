@@ -126,7 +126,14 @@ struct HxBundleView
     const HxBinImage *images;
     const HxBinLayout *layouts;
     const HxBinPipe *pipes;
-    const HxBinDescriptor *descriptors;
+    const uint8_t *descriptors;
+    // Odd layout counts leave this wire table only four-byte aligned.
+    HxBinDescriptor descriptor(uint32_t index) const
+    {
+        HxBinDescriptor d;
+        memcpy(&d, descriptors + index * sizeof(d), sizeof(d));
+        return d;
+    }
     const HxBinDispatch *dispatches;
     const HxBinPlan *plans;
     const uint8_t *blob;
@@ -226,21 +233,21 @@ static inline bool hx_bundle_parse_tables(const uint8_t *raw, HxBundleView *out,
     out->images = reinterpret_cast<const HxBinImage *>(take(h.n_images, sizeof(HxBinImage)));
     out->layouts = reinterpret_cast<const HxBinLayout *>(take(h.n_layouts, sizeof(HxBinLayout)));
     out->pipes = reinterpret_cast<const HxBinPipe *>(take(h.n_pipes, sizeof(HxBinPipe)));
-    out->descriptors = reinterpret_cast<const HxBinDescriptor *>(take(h.n_descriptors, sizeof(HxBinDescriptor)));
+    out->descriptors = take(h.n_descriptors, sizeof(HxBinDescriptor));
     out->dispatches = reinterpret_cast<const HxBinDispatch *>(take(h.n_dispatches, sizeof(HxBinDispatch)));
     out->plans = reinterpret_cast<const HxBinPlan *>(take(h.n_plans, sizeof(HxBinPlan)));
     out->blob = blob_there ? raw + off : nullptr;
 
     uint64_t estimate = 8ull * HX_UBO_BYTES + HX_EST_SPARE;
-    bool has_buf[HX_MAX_RES_ID]{};
+    const HxBinBuffer *buffers[HX_MAX_RES_ID]{};
     bool has_img[HX_MAX_RES_ID]{};
     for (uint32_t i = 0; i < h.n_buffers; i++)
     {
         const HxBinBuffer &b = out->buffers[i];
-        if (b.id < 2u || b.id >= HX_MAX_RES_ID || has_buf[b.id] || b.size == 0)
+        if (b.id < 2u || b.id >= HX_MAX_RES_ID || buffers[b.id] || b.size == 0)
             return hx_bundle_err(err, err_cap, "invalid buffer entry");
         estimate += b.size;
-        has_buf[b.id] = true;
+        buffers[b.id] = &b;
         if (b.data_off != HX_NO_DATA)
         {
             if ((b.data_off & 3u) != 0 || (uint64_t)b.data_off + b.size > h.blob_bytes)
@@ -275,6 +282,17 @@ static inline bool hx_bundle_parse_tables(const uint8_t *raw, HxBundleView *out,
         if (p.layout_count == 0 || p.layout_count > 32u ||
             (uint64_t)p.layout_first + p.layout_count > h.n_layouts)
             return hx_bundle_err(err, err_cap, "pipeline layout out of bounds");
+        const auto *layout = out->layouts + p.layout_first;
+        for (uint32_t j = 0; j < p.layout_count; ++j)
+        {
+            const auto &l = layout[j];
+            if (l.slot >= 128 || !l.count || l.count > 32 ||
+                (l.type != 0 && l.type != 2 && l.type != 3 && l.type != 6 && l.type != 7))
+                return hx_bundle_err(err, err_cap, "invalid descriptor layout");
+            for (uint32_t k = 0; k < j; ++k)
+                if (layout[k].slot == l.slot)
+                    return hx_bundle_err(err, err_cap, "duplicate layout slot");
+        }
     }
     for (uint32_t i = 0; i < h.n_dispatches; i++)
     {
@@ -282,18 +300,33 @@ static inline bool hx_bundle_parse_tables(const uint8_t *raw, HxBundleView *out,
         if (d.pipeline >= h.n_pipes || d.x == 0 || d.y == 0 || d.z == 0 ||
             (uint64_t)d.desc_first + d.desc_count > h.n_descriptors)
             return hx_bundle_err(err, err_cap, "dispatch out of bounds");
+        const auto &pipe = out->pipes[d.pipeline];
+        const auto *layout = out->layouts + pipe.layout_first;
+        uint32_t seen[32]{}, required = 0;
+        for (uint32_t k = 0; k < pipe.layout_count; ++k)
+            required += layout[k].count;
+        if (required != d.desc_count)
+            return hx_bundle_err(err, err_cap, "incomplete descriptor coverage");
         for (uint32_t j = 0; j < d.desc_count; j++)
         {
-            const HxBinDescriptor &r = out->descriptors[d.desc_first + j];
+            const auto r = out->descriptor(d.desc_first + j);
+            uint32_t k = 0;
+            while (k < pipe.layout_count && layout[k].slot != r.slot) ++k;
+            if (k == pipe.layout_count || layout[k].type != r.type || r.element >= layout[k].count ||
+                (seen[k] & (1u << r.element)))
+                return hx_bundle_err(err, err_cap, "invalid or duplicate descriptor");
+            seen[k] |= 1u << r.element;
             if (r.type == 6u || r.type == 7u)
             {
-                if (r.resource == 1u)
-                {
-                    if ((uint64_t)r.offset + r.bytes > h.ubo_bytes)
-                        return hx_bundle_err(err, err_cap, "UBO descriptor out of bounds");
-                }
-                else if (r.resource >= HX_MAX_RES_ID || !has_buf[r.resource])
-                    return hx_bundle_err(err, err_cap, "missing buffer resource");
+                const bool ring = r.resource == 1u;
+                const auto *buf = r.resource < HX_MAX_RES_ID ? buffers[r.resource] : nullptr;
+                if (ring ? r.type != 6u : !buf || !(buf->usage & (r.type == 6u ? 0x10u : 0x20u)))
+                    return hx_bundle_err(err, err_cap, "invalid buffer resource or usage");
+                const uint32_t size = ring ? h.ubo_bytes : buf->size;
+                // VK_WHOLE_SIZE is used by storage buffers in existing captures.
+                if (r.offset >= size || !r.bytes ||
+                    (r.bytes > size - r.offset && !(r.type == 7u && r.bytes == UINT64_MAX)))
+                    return hx_bundle_err(err, err_cap, "buffer slice out of bounds");
             }
             else if (r.type == 0u)
             {
@@ -323,9 +356,42 @@ static inline bool hx_bundle_parse_tables(const uint8_t *raw, HxBundleView *out,
         if ((p.args_off & 3u) != 0 || (uint64_t)p.args_off + h.ubo_bytes > h.blob_bytes)
             return hx_bundle_err(err, err_cap, "plan UBO template out of bounds");
         const uint32_t offs[7] = {p.x, p.y, p.prevY, p.prevX, p.y2, p.x2, p.reset};
-        for (uint32_t o : offs)
-            if (o != 0 && ((o & 3u) != 0 || o + 4u > h.ubo_bytes))
+        for (unsigned j = 0; j < 7; ++j)
+        {
+            const bool optional = i == 0 && (j == 2 || j == 3 || j == 6);
+            const uint32_t o = offs[j];
+            if ((!optional && !o) || (o & 3u) || o > h.ubo_bytes - 4u)
                 return hx_bundle_err(err, err_cap, "plan patch offset out of bounds");
+        }
+        if (!!p.prevY != !!p.prevX)
+            return hx_bundle_err(err, err_cap, "incomplete previous jitter pair");
+    }
+    return true;
+}
+
+// Vulkan descriptor types 0..7. Shared with f4_dpool_make.
+static constexpr uint32_t HX_POOL_SETS = 257;
+static constexpr uint32_t HX_POOL_COUNTS[] = {256, 8, 512, 257, 0, 0, 2048, 1024};
+static inline bool hx_bundle_fits_pool(const HxBundleView &v, unsigned ring, bool filter)
+{
+    uint32_t sets = filter ? ring : 0, counts[8]{};
+    counts[2] = counts[3] = counts[6] = sets;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        const auto &plan = v.plans[i];
+        const unsigned copies = i == 0 ? 1 : i == 1 ? ring / 2 : (ring + 1) / 2;
+        sets += copies * plan.count;
+        if (sets > HX_POOL_SETS) return false;
+        for (unsigned j = 0; j < plan.count; ++j)
+        {
+            const auto &pipe = v.pipes[v.dispatches[plan.start + j].pipeline];
+            for (unsigned k = 0; k < pipe.layout_count; ++k)
+            {
+                const auto &l = v.layouts[pipe.layout_first + k];
+                counts[l.type] += l.count * copies;
+                if (counts[l.type] > HX_POOL_COUNTS[l.type]) return false;
+            }
+        }
     }
     return true;
 }
