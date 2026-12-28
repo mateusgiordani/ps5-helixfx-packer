@@ -16,12 +16,19 @@ AUX = ["expo_sum.spv", "dump_reduce.spv", "dump_expo.spv", "dump_input.spv", "du
 # Pins mirror hxk_header_ok in include/hxk_bundle.h.
 PINS = {
     (1280, 720, 2560, 1440): (0x763CBBB2, 0xFCB5ECF4, 0xF1DF3BDE),
+    (1920, 1080, 2560, 1440): (0x763CBBB2, 0x4F34B80B, 0x297A050F),
     (1280, 720, 3840, 2160): (0x16F65D72, 0x09D50D0D, 0x92050C73),
 }
 
 OUTPUT_SHAPES = {
-    "0de7ee30e947ccc15a3cd8bdbcd1c461b5170a7d23054e6cfccf66e9f81c5b4f",  # 1440p output shape
-    "fbd3b1f35084a08aa0ba79a1c874dfc13a660de9af07c36c03f9208752fabf86",  # 4K output shape
+    (1280, 720, 2560, 1440): ("SPV_OUT_SHAPE_22.spv", "0de7ee30e947ccc15a3cd8bdbcd1c461b5170a7d23054e6cfccf66e9f81c5b4f"),
+    (1920, 1080, 2560, 1440): ("SPV_OUT_LO_CONSTRELAX.spv", "df43238e3de86345e9013efc888b62e87efb46817e636ca26197b19356f28ce9"),
+    (1280, 720, 3840, 2160): ("SPV_OUT_SHAPE_38.spv", "fbd3b1f35084a08aa0ba79a1c874dfc13a660de9af07c36c03f9208752fabf86"),
+}
+
+OUTPUT_PART_PINS_1440 = {
+    720: (0x6B374172, 0xAF4051B6, 0xDD95A063, 0x38F07957),
+    1080: (0x18DEC413, 0x6181F157, 0x757164E6, 0x145B73AA),
 }
 
 
@@ -41,7 +48,7 @@ def names(folder: Path):
 
 def variant(blob: bytes, profile: str) -> bytes:
     """Apply optional SPIR-V 1.6 Nontemporal (0x4000) output store mask to verified K output shaders."""
-    if hashlib.sha256(blob).hexdigest() not in OUTPUT_SHAPES:
+    if hashlib.sha256(blob).hexdigest() not in {h for _, h in OUTPUT_SHAPES.values()}:
         raise ValueError("Unknown K output shader")
     if profile == "base":
         return blob
@@ -86,6 +93,8 @@ def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, ex
     for i, name in enumerate(names(folder)):
         blob = ((folder if i < 5 else kernels) / name).read_bytes()
         if i == 32:
+            if (name, hashlib.sha256(blob).hexdigest()) != OUTPUT_SHAPES[pair]:
+                raise ValueError(f"{folder}: K output shader {name} does not match recorded pair {pair}")
             blob = variant(blob, nt)
         if ro and i - 5 in ro_weights.STAGES:
             blob = ro_weights.rewrite(blob, i - 5)
@@ -129,6 +138,10 @@ def verify_hxk(path: Path) -> None:
         raise ValueError(f"{path}: layout/template/table signature mismatch")
     if (flags & ~21) != 10:
         raise ValueError(f"{path}: unsupported flags 0x{flags:x}")
+    if oh == 1440:
+        flavour = (flags & 1) | ((flags & 4) >> 1)
+        if part_hashes[34] != OUTPUT_PART_PINS_1440[lh][flavour]:
+            raise ValueError(f"{path}: 1440p output shader pin mismatch for {lw}x{lh} flags=0x{flags:x}")
     ro_tag = " ro-weights" if (flags & ro_weights.FLAG) else ""
     print(f"OK {path} ({lw}x{lh} -> {ow}x{oh}, flags=0x{flags:x}{ro_tag}, {len(blob):,} B, sha256={hashlib.sha256(blob).hexdigest()[:16]}...)")
 

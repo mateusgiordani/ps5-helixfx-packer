@@ -36,7 +36,7 @@ static inline uint32_t hxk_hash(const void *p,size_t n){
     for(size_t i=0;i<n;i++) h=(h^b[i])*16777619u;
     return h;
 }
-// Pin layouts, templates (including all pushes) and table spans to the two
+// Pin layouts, templates (including all pushes) and table spans to the three
 // replayed profiles. FNV detects damage, it does not authenticate GPU code.
 static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
     if(!h || bytes!=h->bytes || bytes>32u*1024*1024 || memcmp(h->magic,"HXPS5K01",8)
@@ -45,8 +45,11 @@ static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
     // Match the entire pair. A new trace needs its own validated signature,
     // even if its output size is already supported.
     struct Profile { uint32_t lw,lh,ow,oh,layout,constants,tables; };
+    // KLY1 describes the output grid and arena, identical for both 1440p traces.
+    // The input-specific parameters and lookup page are pinned by constants and tables.
     static constexpr Profile profiles[] = {
         {1280,720,2560,1440,0x763cbbb2u,0xfcb5ecf4u,0xf1df3bdeu},
+        {1920,1080,2560,1440,0x763cbbb2u,0x4f34b80bu,0x297a050fu},
         {1280,720,3840,2160,0x16f65d72u,0x09d50d0du,0x92050c73u},
     };
     const Profile *match=nullptr;
@@ -57,6 +60,16 @@ static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
        hxk_hash(&l,sizeof l)!=match->layout ||
        h->part[0].size!=7456 || h->part[0].hash!=match->constants ||
        h->part[1].size!=3619700 || h->part[1].hash!=match->tables) return 0;
+    // The two 1440p captures share layout, but require distinct output shaders.
+    if(h->oh==1440){
+        // Per input: base, Wave32, NT, Wave32+NT. RO never modifies part 34.
+        static constexpr uint32_t output[2][4]={
+            {0x6b374172u,0xaf4051b6u,0xdd95a063u,0x38f07957u},
+            {0x18dec413u,0x6181f157u,0x757164e6u,0x145b73aau}
+        };
+        unsigned flavour=(h->flags & HXK_WAVE32) | ((h->flags & HXK_NT)>>1);
+        if(h->part[34].hash!=output[h->lh==1080][flavour]) return 0;
+    }
     uint64_t at=sizeof *h;
     for(unsigned i=0;i<35;i++){
         const HxkPart &p=h->part[i];
