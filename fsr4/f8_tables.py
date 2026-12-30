@@ -7,10 +7,23 @@ import argparse
 import json
 import os
 import struct
+import tempfile
 from hashlib import sha256
 from pathlib import Path
 
 EXPECTED_F8_SHA256 = "3e247b93269c85fe9347b82049575d93b82fa4799f617c3f3b57b10cb0dc5a76"
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Publish one complete file, preserving the previous file on failure."""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    staged = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def write_packs(dest: Path, output: list, payloads: dict, members: list) -> None:
@@ -34,7 +47,7 @@ def write_packs(dest: Path, output: list, payloads: dict, members: list) -> None
             h = ((h ^ x) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
         header = struct.pack("<8sIIQQ", b"F4PS5B01", 1, family, len(body), h)
         out_path = dest / f"fsr4-f8-{kind}.f4bin"
-        out_path.write_bytes(header + body)
+        atomic_write(out_path, header + body)
         print(f"Wrote {out_path} ({len(header) + len(body):,} B, fnv64=0x{h:016x})")
         output.append(f"#define F4_PACK_{family}_SIZE {len(body)}u")
         output.append(f"#define F4_PACK_{family}_HASH {h}ull")
@@ -181,7 +194,7 @@ def generate_f8(f8_elf: Path, out_dir: Path = None, verify_only: bool = False, w
                 "static const f4_blob f4_w_tab[F4_NW]={", *weights, "};",
                 "static const f4_variant f4_var_tab[F4_NVAR]={", *variants, "};",
             ])
-            (dest / "fsr4_f4_data.h").write_bytes(("\n".join(output) + "\n").encode("ascii"))
+            atomic_write(dest / "fsr4_f4_data.h", ("\n".join(output) + "\n").encode("ascii"))
             print(f"Wrote {dest / 'fsr4_f4_data.h'}")
 
 

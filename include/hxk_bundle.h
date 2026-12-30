@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-enum { HXK_WAVE32=1, HXK_MVLO=2, HXK_NT=4, HXK_RG16F=8, HXK_FLAG_RO_WEIGHTS=16 };
+enum { HXK_WAVE32=1, HXK_MVLO=2, HXK_NT=4, HXK_RG16F=8, HXK_FLAG_RO_WEIGHTS=16, HXK_NT_STACK=32 };
 // HXK_FLAG_RO_WEIGHTS: the eight large stages read their static weight table through a NonWritable
 // SSBO at binding 14, bound to the same arena window as binding 12. Clear in every older pack.
 // HXK_RG16F describes the source bundle ABI. Runtime history storage is selected independently.
@@ -40,7 +40,7 @@ static inline uint32_t hxk_hash(const void *p,size_t n){
 // replayed profiles. FNV detects damage, it does not authenticate GPU code.
 static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
     if(!h || bytes!=h->bytes || bytes>32u*1024*1024 || memcmp(h->magic,"HXPS5K01",8)
-       || h->n_stages!=33 || (h->flags&~21u)!=10
+       || h->n_stages!=33 || (h->flags&~53u)!=10 || ((h->flags&HXK_NT_STACK) && (h->flags&HXK_NT))
        || h->hash!=hxk_hash(h,offsetof(HxkHeader,hash))) return 0;
     // Match the entire pair. A new trace needs its own validated signature,
     // even if its output size is already supported.
@@ -61,7 +61,17 @@ static inline int hxk_header_ok(const HxkHeader *h,uint64_t bytes){
        h->part[0].size!=7456 || h->part[0].hash!=match->constants ||
        h->part[1].size!=3619700 || h->part[1].hash!=match->tables) return 0;
     // The two 1440p captures share layout, but require distinct output shaders.
-    if(h->oh==1440){
+    if(h->flags&HXK_NT_STACK){
+        // Pin the ordered input/network hashes and the exact history-only output.
+        static constexpr uint32_t buffers[2][2]={{0xe8144c47u,0xe4168175u},{0x1f1839f9u,0x581aba33u}};
+        static constexpr uint32_t history[3][2]={{0x1d19d363u,0xcca77257u},{0xb6f03666u,0x8172ef2au},
+                                                 {0x6a352dc9u,0xa92eb9cdu}};
+        uint32_t hashes[28]={h->part[5].hash};
+        for(unsigned i=1;i<28;i++) hashes[i]=h->part[i+6].hash;
+        unsigned wave=h->flags&HXK_WAVE32;
+        if(hxk_hash(hashes,sizeof hashes)!=buffers[bool(h->flags&HXK_FLAG_RO_WEIGHTS)][wave] ||
+           h->part[34].hash!=history[h->oh==2160?2:h->lh==1080][wave]) return 0;
+    } else if(h->oh==1440){
         // Per input: base, Wave32, NT, Wave32+NT. RO never modifies part 34.
         static constexpr uint32_t output[2][4]={
             {0x6b374172u,0xaf4051b6u,0xdd95a063u,0x38f07957u},
@@ -133,7 +143,9 @@ static inline int hxk_part_ok(const HxkHeader *h,unsigned i,const void *data,siz
             uint32_t mask;
             if(len!=20) return 0;
             memcpy(&mask,b+at+16,4);
-            if(bool(mask&0x4000)!=bool(h->flags&HXK_NT)) return 0;
+            // Pinned output order is four final writes followed by histories 9..11.
+            bool nt=(h->flags&HXK_NT) || ((h->flags&HXK_NT_STACK) && writes>=4);
+            if(bool(mask&0x4000)!=nt) return 0;
             writes++;
         }
         at+=len;

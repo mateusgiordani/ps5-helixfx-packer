@@ -81,6 +81,57 @@ def variant(blob: bytes, profile: str) -> bytes:
     return struct.pack(f"<{len(w)}I", *w)
 
 
+STACK_FLAG = 32
+STACK_COUNTS = dict(zip((3, *range(5, 32)), (
+    4, 8, 12, 14, 7, 2, 3, 4, 8, 8, 8, 2, 2, 3, 4, 8, 8, 4, 2, 3, 4, 8, 8, 4, 3, 8, 8, 6,
+)))
+# SHA-256 over the ordered source module digests, before RO or Wave32.
+STACK_SOURCE = "0256c7c0ce5f38c05639e9238c8fa955f5767c1d00a440235c92d64d08b02e30"
+STACK_BUFFERS = (0xE8144C47, 0xE4168175, 0x1F1839F9, 0x581ABA33)
+STACK_OUTPUT = {
+    (720, 1440): (0x1D19D363, 0xCCA77257),
+    (1080, 1440): (0xB6F03666, 0x8172EF2A),
+    (720, 2160): (0x6A352DC9, 0xA92EB9CD),
+}
+
+
+def stream_stores(blob: bytes, stage: int) -> bytes:
+    """Follow StorageBuffer pointers only. Preserve optional alignment and scope operands."""
+    if len(blob) < 20 or len(blob) % 4:
+        raise ValueError("Truncated stack shader")
+    words = struct.unpack(f"<{len(blob) // 4}I", blob)
+    if words[0] != 0x07230203 or words[1] not in (0x10500, 0x10600):
+        raise ValueError("Unexpected stack shader header")
+    out = list(words[:5])
+    bindings, pointers = {}, set()
+    targets = {64} if stage == 3 else {12, 13}
+    at, count = 5, 0
+    while at < len(words):
+        n, op = divmod(words[at], 65536)
+        if not n or at + n > len(words) or (op in (59, 65, 66, 83) and n < 4) or (op in (62, 71) and n < 3):
+            raise ValueError("Malformed stack instruction")
+        a = list(words[at:at+n])
+        at += n
+        if op == 71 and a[2] == 33:  # OpDecorate Binding
+            if n != 4 or a[1] in bindings:
+                raise ValueError("Ambiguous stack binding")
+            bindings[a[1]] = a[3]
+        elif op == 59 and a[3] == 12 and bindings.get(a[2]) in targets:
+            pointers.add(a[2])
+        elif op in (65, 66, 83) and a[3] in pointers:
+            pointers.add(a[2])
+        elif op == 62 and a[1] in pointers:
+            if n == 3:
+                a[0] += 1 << 16
+                a.append(0)
+            a[3] |= 4
+            count += 1
+        out.extend(a)
+    if count != STACK_COUNTS.get(stage):
+        raise ValueError(f"Unexpected stack store count at stage {stage}: {count}")
+    return struct.pack(f"<{len(out)}I", *out)
+
+
 def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, expected=None, ro: bool = False) -> bytes:
     frames = (folder / "frames.bin").read_bytes()
     layout = frames[:2376]
@@ -95,14 +146,23 @@ def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, ex
     lw, lh = pair[:2]
     if ro:
         ro_weights.check_layout(layout, parts[0][4768:], parts[1])
-    for i, name in enumerate(names(folder)):
-        blob = ((folder if i < 5 else kernels) / name).read_bytes()
+    stage_names = names(folder)
+    modules = [((folder if i < 5 else kernels) / name).read_bytes()
+               for i, name in enumerate(stage_names)]
+    if nt == "stack":
+        source = hashlib.sha256(b"".join(hashlib.sha256(modules[i]).digest() for i in STACK_COUNTS))
+        if source.hexdigest() != STACK_SOURCE:
+            raise ValueError("Unknown stack source shaders")
+    for i, (name, blob) in enumerate(zip(stage_names, modules)):
         if i == 32:
             if (name, hashlib.sha256(blob).hexdigest()) != OUTPUT_SHAPES[pair]:
                 raise ValueError(f"{folder}: K output shader {name} does not match recorded pair {pair}")
-            blob = variant(blob, nt)
         if ro and i - 5 in ro_weights.STAGES:
             blob = ro_weights.rewrite(blob, i - 5)
+        if nt == "stack" and i in STACK_COUNTS:
+            blob = stream_stores(blob, i)
+        if i == 32:
+            blob = variant(blob, "others" if nt == "stack" else nt)
         if wave32:
             blob = blob[:8] + struct.pack("<I", 0x4832) + blob[12:]
         subprocess.run([validator, "--target-env", "vulkan1.3", "-"], input=blob, check=True)
@@ -117,6 +177,8 @@ def build(folder: Path, kernels: Path, wave32: bool, nt: str, validator: str, ex
     if pos > MAX_TOTAL:
         raise ValueError(f"{folder}: total size {pos} exceeds 32 MiB cap")
     flags = 10 | int(wave32) | (4 if nt == "all" else 0) | (ro_weights.FLAG if ro else 0)
+    if nt == "stack":
+        flags |= STACK_FLAG
     header = struct.pack("<8s7I", b"HXPS5K01", pos, flags, lw, lh, w, h, 33) + entries + layout
     return header + struct.pack("<I", fnv(header)) + b"".join(parts)
 
@@ -177,9 +239,15 @@ def verify_hxk(path: Path) -> None:
     layout_hash = fnv(blob[456:2832])
     if (layout_hash, part_hashes[0], part_hashes[1]) != PINS[pair]:
         raise ValueError(f"{path}: layout/template/table signature mismatch")
-    if (flags & ~21) != 10:
+    if (flags & ~(21 | STACK_FLAG)) != 10 or (flags & STACK_FLAG and flags & 4):
         raise ValueError(f"{path}: unsupported flags 0x{flags:x}")
-    if oh == 1440:
+    if flags & STACK_FLAG:
+        hashes = struct.pack("<28I", *(part_hashes[i + 2] for i in STACK_COUNTS))
+        if fnv(hashes) != STACK_BUFFERS[(flags & 1) + 2 * bool(flags & ro_weights.FLAG)]:
+            raise ValueError(f"{path}: stack buffer shader pin mismatch")
+        if part_hashes[34] != STACK_OUTPUT[lh, oh][flags & 1]:
+            raise ValueError(f"{path}: stack output shader pin mismatch")
+    elif oh == 1440:
         flavour = (flags & 1) | ((flags & 4) >> 1)
         if part_hashes[34] != OUTPUT_PART_PINS_1440[lh][flavour]:
             raise ValueError(f"{path}: 1440p output shader pin mismatch for {lw}x{lh} flags=0x{flags:x}")
@@ -194,11 +262,14 @@ def main() -> None:
     p.add_argument("out", type=Path, nargs="?", help="Output file (or output directory when --all)")
     p.add_argument("--verify", type=Path, default=None, help="Verify an existing HXPS5K01 .hxbin file")
     p.add_argument("--wave32", action="store_true", help="Tag SPIR-V modules with 0x4832 for PS5 Wave32")
-    p.add_argument("--nt", action="store_true", help="Apply experimental SPIR-V 1.6 Nontemporal stores on stage 32")
+    hints = p.add_mutually_exclusive_group()
+    hints.add_argument("--nt-stack", action="store_true", help="Experimental nontemporal scratch and history stores")
+    hints.add_argument("--nt", action="store_true", help="Apply experimental SPIR-V 1.6 Nontemporal stores on stage 32")
     p.add_argument("--ro-weights", action="store_true", help="Split static weight tables onto read-only binding 14 (requires HelixFX v1.4.1+, -5.58%% bit-exact)")
     p.add_argument("--validator", default="spirv-val", help="Path to spirv-val executable")
     p.add_argument("--all", action="store_true", help="Scan frame-<lh>-<oh> directories and write available pairs to out/")
     a = p.parse_args()
+    profile = "stack" if a.nt_stack else "all" if a.nt else "base"
 
     try:
         if a.verify is not None:
@@ -216,7 +287,7 @@ def main() -> None:
                 if not (folder / "frames.bin").is_file():
                     print(f"{folder}: missing trace/layout")
                     continue
-                data = build(folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, pair, ro=a.ro_weights)
+                data = build(folder, a.kernels, a.wave32, profile, a.validator, pair, ro=a.ro_weights)
                 prefix = "model-k-w32" if a.wave32 else "model-k"
                 path = a.out / f"{prefix}-{lw}x{lh}-{ow}x{oh}.hxbin"
                 print(path, publish(path, data))
@@ -225,7 +296,7 @@ def main() -> None:
                 p.error("No verified K traces found")
             return
 
-        data = build(a.folder, a.kernels, a.wave32, "all" if a.nt else "base", a.validator, ro=a.ro_weights)
+        data = build(a.folder, a.kernels, a.wave32, profile, a.validator, ro=a.ro_weights)
         print(a.out, publish(a.out, data))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         p.error(str(exc))

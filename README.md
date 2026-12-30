@@ -95,6 +95,10 @@ python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5
 python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5-ro/model-k-w32-1280x720-2560x1440.hxbin
 python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5-ro/model-k-w32-1280x720-3840x2160.hxbin
 
+# Experimental opt-in for scratch and history stores. Final color stays unchanged.
+# Requires a loader supporting HXK_NT_STACK (0x20). Cannot be combined with --nt.
+python3 -B model_k/pack_hxkbin.py <recording> <kernels-dir> out/stack.hxbin --wave32 --ro-weights --nt-stack
+
 # Run self-contained unit tests (no proprietary files needed)
 python3 -m unittest discover -s model_k -p "test_*.py" -v
 ```
@@ -107,6 +111,7 @@ Extract `fsr4-f8-lite.f4bin` and `fsr4-f8-full.f4bin` from your own local `vicef
 
 ```bash
 python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
+python3 -m unittest discover -s fsr4 -p "test_*.py" -v
 ```
 
 ---
