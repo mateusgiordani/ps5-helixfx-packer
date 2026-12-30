@@ -2,15 +2,21 @@
 
 # ps5-helixfx-packer
 
+## HelixFX v1.4.8 pack selection
+
+For **HELIXSR E FAST**, install the existing Wave32 NT16 Model E pack that outputs **2560x1440**, even for 4K. Match the input to your render size (720p, 1080p or 1440p). For example, 1080p to 4K uses `/data/helixsr/model-e-w32-1920x1080-2560x1440.hxbin`. At 1440p output, FAST skips the finish. Direct HELIXSR E still uses the pack matching the final output.
+
+At 4K, E FAST defaults to Catmull-Rom and K Hybrid defaults to Lanczos2-AR. Select EASU explicitly to keep the old K Hybrid look. Optional LS1 uses your own `/data/ps5-lsfg/ls1.pack` and adds 42.2 MiB. If LS1 is unavailable, FAST falls back to Catmull-Rom and K Hybrid to EASU. Generate packs locally on your PC and transfer only the packs.
+
 Standalone open-source (GPL-3.0) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)** — specialized for the **Base PS5 (`CFI-1014A`, AMD Oberon GFX1013)**, profiled and validated across both a real Base PS5 and an **AMD BC-250** (shared Oberon GFX1013 silicon).
 
 Use these scripts locally on your PC to pack and validate your own model files into the external PS5 bundle formats read from `/data/helixsr/` and `/data/ps5-lsfg/`:
 - **HelixSR Model E (`HXPS5B01`)** — 6 resolution pairs, Wave32 + SPIR-V 1.6 Nontemporal (`NT16`)
 - **HelixSR Model K (`HXPS5K01`)** — Wave32 + optional `--ro-weights` (scalar-cached binding 14, `-5.58%` bit-exact, requires HelixFX v1.4.1+) validated against `spirv-val`
 - **FSR4 External (`F4PS5B01`)** — `fsr4-f8-lite.f4bin` and `fsr4-f8-full.f4bin`
-- **Lossless Scaling Frame Gen & LS1 (`HXLSFG01` / `HXLS1001`)** — `/data/ps5-lsfg/lsfg.pack` (LSFG 3.1), `/data/ps5-lsfg/lsfg4.pack` (LSFG 4.0 from Steam 3.3.0.0), and `/data/ps5-lsfg/ls1.pack` (LS1 Performance sharpness 0–4) built offline from your own legally owned Steam `Lossless.dll` (zero `Lossless.dll`, DXBC, or `vkd3d-shader` on PS5)
+- **Lossless Scaling Frame Gen & LS1 (`HXLSFG01` / `HXLS1001`)** — `/data/ps5-lsfg/lsfg.pack` (LSFG 3.1), `/data/ps5-lsfg/lsfg4.pack` (LSFG 4.0 from Steam 3.3.0.0), and `/data/ps5-lsfg/ls1.pack` (LS1 Performance sharpness 0–4) built offline from your own legally owned Steam Lossless Scaling DLL (zero Lossless Scaling DLL, DXBC, or `vkd3d-shader` on PS5)
 
-> **Never distribute generated `.hxbin`, `.f4bin`, `.pack`, `helixsr.dll`, NVIDIA DLSS DLLs, or `Lossless.dll`.** Keep all input and output files local and private.
+> **Never distribute generated `.hxbin`, `.f4bin`, `.pack`, `helixsr.dll`, NVIDIA DLSS DLLs, or Lossless Scaling DLL.** Keep all input and output files local and private.
 
 ---
 
@@ -100,7 +106,7 @@ python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
 
 ## 4. Lossless Scaling BYOF Packs (`lsfg.pack`, `lsfg4.pack`, `ls1.pack`)
 
-Build private shader packs offline on your PC from your own legally owned Steam `Lossless.dll` (requires Node.js + `glslangValidator` + `spirv-val` for `pack_lsfg4.py` and `pack_ls1.py`):
+Build private shader packs offline on your PC from your own legally owned Steam Lossless Scaling DLL (requires Node.js + `glslangValidator` + `spirv-val` for `pack_lsfg4.py` and `pack_ls1.py`):
 
 ```bash
 # A) LSFG 3.1 Performance -> out/lsfg/lsfg.pack (from LS 3.1/3.2 DLL with native SPIR-V)
@@ -112,7 +118,7 @@ python3 -B lsfg/pack_lsfg4.py --dll <path-to-your-Lossless-3.3.dll> --out out/ls
 python3 -B lsfg/pack_lsfg4.py --inspect out/lsfg/lsfg4.pack
 
 # C) LS1 Performance Spatial Finish (sharpness 0..4, works with BOTH LS 3.1/3.2 and Steam 3.3.0.0 DLL) -> out/lsfg/ls1.pack
-python3 -B lsfg/pack_ls1.py --dll <path-to-your-Lossless.dll> --out out/lsfg/ls1.pack
+python3 -B lsfg/pack_ls1.py --dll <path-to-your-local-dll> --out out/lsfg/ls1.pack
 python3 -B lsfg/pack_ls1.py --inspect out/lsfg/ls1.pack
 
 # Run all self-contained unit tests (no proprietary DLL needed)
