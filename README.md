@@ -8,7 +8,7 @@ For **HELIXSR E FAST**, install the existing Wave32 NT16 Model E pack that outpu
 
 At 4K, E FAST defaults to Catmull-Rom and K Hybrid defaults to Lanczos2-AR. Select EASU explicitly to keep the old K Hybrid look. Optional LS1 uses your own `/data/ps5-lsfg/ls1.pack` and adds 42.2 MiB. If LS1 is unavailable, FAST falls back to Catmull-Rom and K Hybrid to EASU. Generate packs locally on your PC and transfer only the packs.
 
-Standalone open-source (GPL-3.0) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)** — specialized for the **Base PS5 (`CFI-1014A`, AMD Oberon GFX1013)**, profiled and validated across both a real Base PS5 and an **AMD BC-250** (shared Oberon GFX1013 silicon).
+Standalone open-source (GPL-3.0-only) BYOF (Bring Your Own File) pack generator and verifier for **[ps5-helixfx](https://github.com/mateusgiordani/ps5-helixfx)** — specialized for the **Base PS5 (`CFI-1014A`, AMD Oberon GFX1013)**, profiled and validated across both a real Base PS5 and an **AMD BC-250** (shared Oberon GFX1013 silicon).
 
 Use these scripts locally on your PC to pack and validate your own model files into the external PS5 bundle formats read from `/data/helixsr/` and `/data/ps5-lsfg/`:
 - **HelixSR Model E (`HXPS5B01`)** — 6 resolution pairs, Wave32 + SPIR-V 1.6 Nontemporal (`NT16`)
@@ -36,7 +36,7 @@ Use these scripts locally on your PC to pack and validate your own model files i
 
 ### Prerequisites (Windows + WSL)
 - Python 3.10+, MinGW-w64 `g++` (64-bit), Vulkan headers (`vulkan/vulkan.h`), public NGX headers (`nvsdk_ngx_vk.h`), and your own locally built HelixSR 3.4.1 `--vulkan` `helixsr.dll`.
-- `spirv-val` (for full SPIR-V 1.3/1.6 verification).
+- WSL/Linux with C++17 `g++` and `spirv-val` for the full verifier. Keep MinGW runtime DLLs on the Windows PATH during capture.
 
 ### Step A — Build the Vulkan capture helper (`capture.exe`)
 ```powershell
@@ -49,8 +49,12 @@ g++ -std=c++17 -O2 -I include -I $vk -I $ngx model_e/reference.cpp "$env:SystemR
 
 ### Step B — Pack Wave32 + NT16 for all 6 resolution pairs
 ```powershell
+$dll = 'C:\SDK\HelixSR\helixsr.dll'  # Adjust to your local build.
+# Generate the six legacy controls for Step C
+python -B model_e/from_dll.py $dll --capture-exe out/capture.exe --profile all -o out/byof-six
+
 # 1) Generate all 6 Wave32 packs -> out/model-e-default/model-e-w32-*.hxbin
-python -B model_e/pack_wave32.py --dll <path-to-your-helixsr.dll> --capture-exe out/capture.exe --profile all -o out/model-e-default
+python -B model_e/pack_wave32.py --dll $dll --capture-exe out/capture.exe --profile all -o out/model-e-default
 
 # 2) Derive NT16 (SPIR-V 1.6 Nontemporal) output variants -> out/model-e-nt16/model-e-w32-*.hxbin
 python -B model_e/pack_wave32.py --nt16 --profile all --src-dir out/model-e-default --nt16-dir out/model-e-nt16
@@ -58,6 +62,7 @@ python -B model_e/pack_wave32.py --nt16 --profile all --src-dir out/model-e-defa
 
 ### Step C — Verify Model E packs
 ```powershell
+$env:HELIXFX_W32_DIR = "out/model-e-default"
 python -B model_e/test_nt16_all.py
 python -B model_e/pack_hxbin.py --verify out/model-e-nt16/model-e-w32-1280x720-2560x1440.hxbin
 ```
@@ -65,7 +70,7 @@ python -B model_e/pack_hxbin.py --verify out/model-e-nt16/model-e-w32-1280x720-2
 ```bash
 # Full C++ parser + spirv-val verification (WSL / Linux)
 python3 -B model_e/verify_wave_default.py \
-  --legacy-dir <dir-with-6-wave64-packs> \
+  --legacy-dir out/byof-six \
   --w32-dir out/model-e-default \
   --nt16-dir out/model-e-nt16 \
   --validator spirv-val
@@ -75,18 +80,20 @@ python3 -B model_e/verify_wave_default.py \
 
 ## 2. HelixSR Model K (`HXPS5K01`, Wave32 + `--ro-weights`)
 
+For K Hybrid at 1080p render resolution, record `frame-1080-1440/` and install `model-k-w32-1920x1080-2560x1440.hxbin` even for 4K output. The spatial finish scales the 1440p intermediate to 4K. Both variants use the same filenames, so keep their output directories separate.
+
 From your local `k_frame_prep` recordings (`frame-<in_h>-<out_h>/`) and extracted Preset K SPIR-V kernels:
 
 ```bash
 # Recommended for HelixFX v1.4.1+: Wave32 + read-only scalar-cached weights (binding 14, -5.58% bit-exact)
-python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5 --all --wave32 --ro-weights --validator spirv-val
+python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5-ro --all --wave32 --ro-weights --validator spirv-val
 
 # Legacy Wave32 pack (compatible with HelixFX v1.3.x / v1.4.0)
-python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5 --all --wave32 --validator spirv-val
+python3 -B model_k/pack_hxkbin.py <recordings-dir> <kernels-dir> out/model-k-ps5-legacy --all --wave32 --validator spirv-val
 
 # Verify a generated HXPS5K01 bundle
-python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5/model-k-w32-1280x720-2560x1440.hxbin
-python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5/model-k-w32-1280x720-3840x2160.hxbin
+python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5-ro/model-k-w32-1280x720-2560x1440.hxbin
+python3 -B model_k/pack_hxkbin.py --verify out/model-k-ps5-ro/model-k-w32-1280x720-3840x2160.hxbin
 
 # Run self-contained unit tests (no proprietary files needed)
 python3 -m unittest discover -s model_k -p "test_*.py" -v
@@ -106,7 +113,7 @@ python3 -B fsr4/f8_tables.py --f8-elf <path-to-your-vicefx-f8.elf> -o out/fsr4
 
 ## 4. Lossless Scaling BYOF Packs (`lsfg.pack`, `lsfg4.pack`, `ls1.pack`)
 
-Build private shader packs offline on your PC from your own legally owned Steam Lossless Scaling DLL (requires Node.js + `glslangValidator` + `spirv-val` for `pack_lsfg4.py` and `pack_ls1.py`):
+Build private shader packs offline on your PC from your own legally owned Steam Lossless Scaling DLL (requires Node.js + `glslangValidator` + `spirv-val` for `pack_lsfg4.py` and `pack_ls1.py`). Both scripts also run `spirv-opt` by default. Pass `--no-opt` to skip optimization.
 
 ```bash
 # A) LSFG 3.1 Performance -> out/lsfg/lsfg.pack (from LS 3.1/3.2 DLL with native SPIR-V)
@@ -139,4 +146,4 @@ Copy generated `.hxbin` and `.f4bin` files to `/data/helixsr/` and your `.pack` 
 
 ## License
 
-**GPL-3.0-only** — see [LICENSE](LICENSE).
+The combined work is **GPL-3.0-only**. See [LICENSE](LICENSE). Individual files retain their copyright and SPDX notices, including GPL-3.0-or-later where indicated.

@@ -26,6 +26,7 @@ def main():
     ap.add_argument("--capture-exe", type=Path, required=True)
     ap.add_argument("-o", type=Path, required=True)
     ap.add_argument("--profile", choices=[*PROFILES, "all"], default="1080-1440")
+    ap.add_argument("--wave32", action="store_true")
     args = ap.parse_args()
     failed = []
     for profile in PROFILES if args.profile == "all" else [args.profile]:
@@ -51,7 +52,7 @@ def build(args, profile):
             work.mkdir(exist_ok=True)
             shutil.copyfile(args.dll, work / "helixsr.dll")
             shutil.copyfile(args.capture_exe, work / "capture.exe")
-            (work / "helixsr.ini").write_text("[Upscaling]\nNetworkResolution = full\nDeepReuse = exact\n[Sharpening]\nSharpener = off\n[Compatibility]\nWaveSize = 64\n")
+            (work / "helixsr.ini").write_text(f"[Upscaling]\nNetworkResolution = full\nDeepReuse = exact\n[Sharpening]\nSharpener = off\n[Compatibility]\nWaveSize = {32 if args.wave32 else 64}\n")
             print("Capturing", name, flush=True)
             subprocess.run([str(work / "capture.exe"), "--sequence", flag, "--mvlo", *extra],
                            cwd=work, check=True, timeout=180)
@@ -62,11 +63,12 @@ def build(args, profile):
         shutil.copyfile(root / "frame.bin", out / "frame.bin")
         (out / "frame.txt").write_text("".join(op + " " + " ".join(map(str, values)) + "\n"
                                                for op, values in compact(rows)))
-        bundle = pack_bundle(root, root)
-        if bundle.name != f"model-e-{lw}x{lh}-{ow}x{oh}.hxbin":
+        bundle = pack_bundle(root, root, wave32=args.wave32)
+        if bundle.name != f"model-e-{'w32-' if args.wave32 else ''}{lw}x{lh}-{ow}x{oh}.hxbin":
             raise ValueError("capture dimensions differ from requested profile")
         verify_bundle(bundle)
-        subprocess.run([str(root / "capture.exe"), "--verify", bundle.name], cwd=root, check=True)
+        if not args.wave32:  # Older capture helpers only understand legacy packs.
+            subprocess.run([str(root / "capture.exe"), "--verify", bundle.name], cwd=root, check=True)
         args.o.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(bundle, args.o / bundle.name)
         print("Saved", args.o / bundle.name)

@@ -15,6 +15,8 @@ MAGIC = b"HXPS5B01"
 VERSION = 1
 FLAG_WAVE64 = 1 << 0
 FLAG_MVLO = 1 << 1
+FLAG_WAVE32 = 1 << 2
+WAVE32_TAG = 0x4832
 UBO_BYTES = 8192
 NO_DATA = 0xFFFFFFFF
 SPV_MAGIC = b"\x03\x02\x23\x07"
@@ -52,7 +54,7 @@ def align16(buf: bytearray):
         buf.extend(b"\0" * (16 - rem))
 
 
-def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
+def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True, *, wave32: bool = False) -> Path:
     compact = capture_dir / "compact"
     src_dir = compact if (compact / "frame.txt").is_file() else capture_dir
     ops = parse_rows(src_dir / "frame.txt")
@@ -130,12 +132,17 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
     pipes = []
     pids = {}
     flat_layouts = []
+    expected_wave = 32 if wave32 else 64
     for k, l_id, sh_id, wave in select("pipe"):
-        if wave != 64:
-            raise ValueError(f"pipeline {k} has wave {wave}, PS5 requires wave64")
+        if wave != expected_wave:
+            raise ValueError(f"pipeline {k} has wave {wave}, expected wave{expected_wave}")
         layout = layouts_by_id[pl[l_id]]
         pids[k] = (len(pipes), layout)
         spv_off, spv_words = shaders[sh_id]
+        if wave32:
+            if spv_words < 5:
+                raise ValueError("short SPIR-V header")
+            struct.pack_into("<I", blob, spv_off + 8, WAVE32_TAG)
         pipes.append((spv_off, spv_words, len(flat_layouts), len(layout)))
         flat_layouts.extend((a[0], a[1], a[2]) for a in layout)
 
@@ -232,7 +239,7 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
         "<8s16IQQ",
         MAGIC,
         VERSION,
-        FLAG_WAVE64 | (FLAG_MVLO if mvlo else 0),
+        (FLAG_WAVE32 if wave32 else FLAG_WAVE64) | (FLAG_MVLO if mvlo else 0),
         lw,
         lh,
         ow,
@@ -252,7 +259,7 @@ def pack_bundle(capture_dir: Path, out_dir: Path, mvlo: bool = True) -> Path:
     )
     assert len(hdr) == 88
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"model-e-{lw}x{lh}-{ow}x{oh}.hxbin"
+    out_path = out_dir / f"model-e-{'w32-' if wave32 else ''}{lw}x{lh}-{ow}x{oh}.hxbin"
     publish(out_path, hdr + payload)
     print(
         f"Wrote {out_path} ({out_path.stat().st_size / 1048576:.2f} MiB): "
@@ -336,7 +343,7 @@ def verify_bundle(path: Path):
         raise ValueError("invalid blob size")
     if len(raw) != expected:
         raise ValueError(f"size mismatch: file {len(raw)} vs header {expected}")
-    if flags != FLAG_WAVE64 | FLAG_MVLO or _ or ubo != UBO_BYTES or npl != 3:
+    if flags not in (FLAG_WAVE64 | FLAG_MVLO, FLAG_WAVE32 | FLAG_MVLO) or _ or ubo != UBO_BYTES or npl != 3:
         raise ValueError("invalid bundle profile")
     if not (0 < lw <= ow <= 8192 and 0 < lh <= oh <= 8192):
         raise ValueError("invalid dimensions")
@@ -374,6 +381,9 @@ def verify_bundle(path: Path):
     for off, words, _, _ in pipes:
         if off % 4 or words < 5 or off + 4 * words > bsz or raw[pos+off:pos+off+4] != SPV_MAGIC:
             raise ValueError("invalid SPIR-V range or magic")
+        generator, = struct.unpack_from("<I", raw, pos + off + 8)
+        if (generator == WAVE32_TAG) != bool(flags & FLAG_WAVE32):
+            raise ValueError("SPIR-V wave profile mismatch")
     for _, x, y, z, first, count in dispatches:
         if not (x and y and z):
             raise ValueError("empty dispatch")

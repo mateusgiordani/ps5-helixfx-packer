@@ -9,6 +9,8 @@
 
 static constexpr char HX_BUNDLE_MAGIC[8] = {'H', 'X', 'P', 'S', '5', 'B', '0', '1'};
 static constexpr uint32_t HX_BUNDLE_VERSION = 1u;
+static constexpr uint32_t HX_BUNDLE_FLAG_WAVE32 = 1u << 2;
+static constexpr uint32_t HX_WAVE32_TAG = 0x4832u;
 static constexpr uint32_t HX_BUNDLE_FLAG_WAVE64 = 1u << 0;
 static constexpr uint32_t HX_BUNDLE_FLAG_MVLO = 1u << 1;
 
@@ -166,8 +168,9 @@ static inline bool hx_bundle_check_header(const HxBundleHeader &h, size_t *expec
         return hx_bundle_err(err, err_cap, "bad bundle magic");
     if (h.version != HX_BUNDLE_VERSION)
         return hx_bundle_err(err, err_cap, "unsupported bundle version");
-    if (h.reserved || h.flags != (HX_BUNDLE_FLAG_WAVE64 | HX_BUNDLE_FLAG_MVLO))
-        return hx_bundle_err(err, err_cap, "expected wave64 + mvlo with no extensions");
+    if (h.reserved || (h.flags != (HX_BUNDLE_FLAG_WAVE64 | HX_BUNDLE_FLAG_MVLO) &&
+                       h.flags != (HX_BUNDLE_FLAG_WAVE32 | HX_BUNDLE_FLAG_MVLO)))
+        return hx_bundle_err(err, err_cap, "expected wave64 or wave32 with mvlo and no extensions");
     if (h.lw == 0 || h.lh == 0 || h.ow == 0 || h.oh == 0 || h.lw > h.ow || h.lh > h.oh || h.ow > 8192 || h.oh > 8192)
         return hx_bundle_err(err, err_cap, "invalid dimensions");
     if (h.ubo_bytes != HX_UBO_BYTES)
@@ -278,6 +281,10 @@ static inline bool hx_bundle_parse_tables(const uint8_t *raw, HxBundleView *out,
             memcpy(&magic, out->blob + p.spv_off, 4);
             if (magic != HX_SPV_MAGIC)
                 return hx_bundle_err(err, err_cap, "invalid SPIR-V magic");
+            uint32_t generator = 0;
+            memcpy(&generator, out->blob + p.spv_off + 8, 4);
+            if ((generator == HX_WAVE32_TAG) != ((h.flags & HX_BUNDLE_FLAG_WAVE32) != 0))
+                return hx_bundle_err(err, err_cap, "SPIR-V wave profile mismatch");
         }
         if (p.layout_count == 0 || p.layout_count > 32u ||
             (uint64_t)p.layout_first + p.layout_count > h.n_layouts)
